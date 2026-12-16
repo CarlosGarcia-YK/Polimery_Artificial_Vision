@@ -41,7 +41,6 @@ from matplotlib.figure import Figure
 import os
 
 #------------------QLabel para la seleccion en la imagen--------------------------
-
 class LassoLabel(QLabel):
    
     selectionFinished = pyqtSignal(list)
@@ -49,21 +48,25 @@ class LassoLabel(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.selection_enabled = False  # Flag to enable/disable selection mode.
-        self.drawing = False            # True while drawing the lasso.
-        self.points = []                # List of points (in widget coordinates) for the current polygon.
-        self.polygons = []              # List of finished polygons (each is a list of QPoint in widget coordinates).
-        self._pixmapRect = None         # The rectangle (inside the label) where the image is drawn.
-        self._scale_factor = 1.0        # Scale factor used to display the image.
+        self.selection_enabled = False  # Flag para habilitar/deshabilitar modo selección.
+        self.drawing = False            # True mientras se arrastra el rectángulo.
+        
+        self.start_point = None         # Esquina inicial al presionar el clic.
+        self.end_point = None           # Esquina opuesta actual mientras se mueve el ratón.
+        
+        self.polygons = []              # Lista de polígonos/rectángulos terminados (en coordenadas del widget).
+        self._pixmapRect = None         # Rectángulo dentro del QLabel donde se dibuja la imagen.
+        self._scale_factor = 1.0        # Factor de escala usado para mostrar la imagen.
 
     def enableSelection(self):
-        """Enable lasso selection mode."""
+        """Enable selection mode."""
         self.selection_enabled = True
 
     def clearPolygons(self):
-        """Clear all drawn polygons."""
+        """Clear all drawn rectangles."""
         self.polygons = []
-        self.points = []
+        self.start_point = None
+        self.end_point = None
         self.update()
 
     def setPixmap(self, pixmap):
@@ -72,15 +75,19 @@ class LassoLabel(QLabel):
         self._computePixmapRect()
         self.update()
 
+    def resizeEvent(self, event):
+        """Recalcular el área de la imagen si la ventana o el QLabel cambian de tamaño."""
+        super().resizeEvent(event)
+        self._computePixmapRect()
+
     def _computePixmapRect(self):
-     
-        if self.pixmap() is None:
+        if self.pixmap() is None or self.pixmap().isNull():
             self._pixmapRect = None
             return
 
         pixmap_size = self.pixmap().size()
         label_size = self.size()
-        # Compute scale factor to fit the image inside the label.
+        
         scale = min(label_size.width() / pixmap_size.width(),
                     label_size.height() / pixmap_size.height())
         new_width = pixmap_size.width() * scale
@@ -90,6 +97,14 @@ class LassoLabel(QLabel):
         self._pixmapRect = QRect(int(x), int(y), int(new_width), int(new_height))
         self._scale_factor = scale
 
+    def _clampToPixmap(self, pos):
+        """Limita las coordenadas del ratón para que no salgan de los bordes de la imagen."""
+        if self._pixmapRect:
+            x = max(self._pixmapRect.left(), min(pos.x(), self._pixmapRect.right()))
+            y = max(self._pixmapRect.top(), min(pos.y(), self._pixmapRect.bottom()))
+            return QPoint(x, y)
+        return pos
+
     def mousePressEvent(self, event):
         if not self.selection_enabled or self.pixmap() is None:
             super().mousePressEvent(event)
@@ -97,90 +112,76 @@ class LassoLabel(QLabel):
 
         if event.button() == Qt.LeftButton and self._pixmapRect and self._pixmapRect.contains(event.pos()):
             self.drawing = True
-            self.points = [event.pos()]
+            self.start_point = self._clampToPixmap(event.pos())
+            self.end_point = self.start_point
             self.update()
         else:
             super().mousePressEvent(event)
 
-   
-
     def mouseMoveEvent(self, event):
         if self.drawing and self.selection_enabled:
-            pos = event.pos()
-            if self._pixmapRect:
-                x = max(self._pixmapRect.left(), min(pos.x(), self._pixmapRect.right()))
-                y = max(self._pixmapRect.top(), min(pos.y(), self._pixmapRect.bottom()))
-                pos = QPoint(x, y)
-
-            if self.points:
-                last_point = self.points[-1]
-                dx = abs(pos.x() - last_point.x())
-                dy = abs(pos.y() - last_point.y())
-
-                # Priorizar movimiento en el eje predominante
-                if dx > dy:
-                    pos.setY(last_point.y())  # Mantener el mismo Y para líneas horizontales
-                else:
-                    pos.setX(last_point.x())  # Mantener el mismo X para líneas verticales
-
-                # Suavizar el trazo con interpolación si la distancia es grande
-                line = QLineF(last_point, pos)
-                steps = max(1, int(line.length() // 2))  # Agregar más puntos para suavizar
-                for i in range(1, steps + 1):
-                    interpolated = line.pointAt(i / steps)
-                    self.points.append(interpolated.toPoint())
-
-            else:
-                self.points.append(pos)
-
+            # Actualizar dinámicamente la esquina opuesta sin guardar todavía
+            self.end_point = self._clampToPixmap(event.pos())
             self.update()
         else:
             super().mouseMoveEvent(event)
 
-
     def mouseReleaseEvent(self, event):
         if self.drawing and self.selection_enabled and event.button() == Qt.LeftButton:
             self.drawing = False
-            # Optionally close the polygon (i.e. add the first point again if needed)
-            if self.points and (self.points[0] != self.points[-1]):
-                self.points.append(self.points[0])
-            # Save the finished polygon (in widget coordinates) for display.
-            self.polygons.append(self.points.copy())
+            self.end_point = self._clampToPixmap(event.pos())
 
-            image_polygon = []
-            if self._pixmapRect:
-                for point in self.points:
-                    image_x = (point.x() - self._pixmapRect.x()) / self._scale_factor
-                    image_y = (point.y() - self._pixmapRect.y()) / self._scale_factor
-                    image_polygon.append((image_x, image_y))  # O convertir a int según se requiera
-            self.selectionFinished.emit(image_polygon)
-            self.points = []
+            # normalized() garantiza que width y height sean positivos sin importar
+            # en qué dirección (izquierda, derecha, arriba, abajo) se arrastró el ratón.
+            rect = QRect(self.start_point, self.end_point).normalized()
 
+            # Evitar guardar clics accidentales sin tamaño (mínimo 2x2 píxeles)
+            if rect.width() > 2 and rect.height() > 2:
+                # Extraer las 4 esquinas como polígono para mantener compatibilidad total
+                rect_points = [
+                    rect.topLeft(),
+                    rect.topRight(),
+                    rect.bottomRight(),
+                    rect.bottomLeft()
+                ]
+                self.polygons.append(rect_points)
+
+                # Convertir las 4 esquinas a coordenadas reales de la imagen
+                image_polygon = []
+                if self._pixmapRect:
+                    for point in rect_points:
+                        image_x = (point.x() - self._pixmapRect.x()) / self._scale_factor
+                        image_y = (point.y() - self._pixmapRect.y()) / self._scale_factor
+                        image_polygon.append((image_x, image_y))
+                
+                # Emitir el resultado únicamente al soltar el clic
+                self.selectionFinished.emit(image_polygon)
+
+            # Limpiar puntos temporales
+            self.start_point = None
+            self.end_point = None
             self.update()
         else:
             super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
-      
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        # Draw finished polygons (with fill).
+        # 1. Dibujar los rectángulos ya guardados (en rojo semitransparente)
         for poly in self.polygons:
             qpoly = QPolygon(poly)
             painter.setPen(QPen(Qt.red, 2))
-            painter.setBrush(QBrush(QColor(255, 0, 0, 100)))  # Semi-transparent red fill.
+            painter.setBrush(QBrush(QColor(255, 0, 0, 100)))
             painter.drawPolygon(qpoly)
 
-        # Draw the current polygon being drawn.
-        if self.drawing and self.points:
-            qpoly = QPolygon(self.points)
+        # 2. Dibujar el rectángulo en curso mientras se mantiene presionado el clic
+        if self.drawing and self.start_point and self.end_point:
+            current_rect = QRect(self.start_point, self.end_point).normalized()
             painter.setPen(QPen(Qt.blue, 2, Qt.DashLine))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawPolyline(qpoly)
-        
-   
+            painter.setBrush(QBrush(QColor(0, 0, 255, 40)))  # Relleno azul suave de vista previa
+            painter.drawRect(current_rect)
 
 # ----------------- QTHREAD PARA CADA PAGINA -------------------
 
@@ -612,82 +613,76 @@ class CleaningProcessor(QThread):
         self.custom_coords = custom_coords  # Por ejemplo, self.custom_selections
         self.avg_time_per_image = 0
         self.temp_dir = tempfile.mkdtemp()
-    
-    def run(self):
-        try:
-            self.start_time = time.time()
-            total_images = len(self.image_paths)
-            
-            # Rectángulos por defecto en caso de que una imagen no tenga selecciones personalizadas
-            default_rects = [
-                [(589, 860), (1002, 858), (590, 934), (1002, 933)],
-                [(480, 114), (481, 2), (1, 2), (1, 114)],
-                [(1178, 2), (1177, 251), (1470, 252), (1470, 2)],
-                [(190, 724), (1, 723), (4, 934), (191, 931)],
-                [(1325, 861), (1468, 864), (1468, 931), (1327, 933)]
-            ]
-            
-            for i, img_path in enumerate(self.image_paths):
-                image = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
-                if image is None:
-                    continue
-
-                # Convertir a RGB (si es necesario) para trabajar con 3 canales
-                if len(image.shape) == 2:
-                    image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-
-                # Convertir la imagen a formato con canal alfa (RGBA) si no lo tiene aún,
-                # para permitir la transparencia (eliminación de píxeles)
-                """if image.shape[2] == 3:
-                    image = cv2.cvtColor(image, cv2.COLOR_RGB2RGBA)
-                """
-                # Si hay selecciones personalizadas para esta imagen, eliminar (hacer transparentes) esos píxeles
-                if self.custom_coords is not None and img_path in self.custom_coords:
-                    pts_list = []
-                    for polygon in self.custom_coords[img_path]:
-                        pts = np.array(polygon, np.int32)
-                        pts = pts.reshape((-1, 1, 2))
-                        pts_list.append(pts)
-                    # Rellenar las áreas seleccionadas con transparencia (0 en el canal alfa)
-                    cv2.fillPoly(image, pts_list, (0, 0, 0, 0))
-                else:
-                    # Si no hay selecciones personalizadas, dibujar los rectángulos por defecto
-                    for rect_points in default_rects:
-                        image = self.draw_rectangle_from_points(image, rect_points)
-                
-                # Guardar la imagen procesada en la carpeta temporal
-                filename = os.path.basename(img_path)
-                temp_output_path = os.path.join(self.temp_dir, filename)
-                cv2.imwrite(temp_output_path, image)
-                
-                # Emitir la señal con la ruta de la imagen procesada
-                self.image_processed.emit(temp_output_path)
-                
-                # Actualizar el progreso
-                progress = int((i + 1) / total_images * 100)
-                self.progress_updated.emit(progress)
-            
-            # Emitir la señal con la ruta general de la carpeta temporal
-            self.path_processed.emit(self.temp_dir)
         
-        except Exception as e:
-            self.error_occurred.emit(f"Error: {str(e)}")
-    
-    def draw_rectangle_from_points(self, image, points, color=(255, 255, 255), thickness=-1):
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-    
-        min_x = min(xs)
-        max_x = max(xs)
-        min_y = min(ys)
-        max_y = max(ys)
-    
-        top_left = (min_x, min_y)
-        bottom_right = (max_x, max_y)
-    
-        cv2.rectangle(image, top_left, bottom_right, color, thickness)
-    
-        return image
+    def run(self):
+            try:
+                self.start_time = time.time()
+                total_images = len(self.image_paths)
+                
+                # Rectángulos por defecto en caso de que ninguna imagen tenga selecciones personalizadas
+                default_rects = [
+                    [(589, 860), (1002, 858), (590, 934), (1002, 933)],
+                    [(480, 114), (481, 2), (1, 2), (1, 114)],
+                    [(1178, 2), (1177, 251), (1470, 252), (1470, 2)],
+                    [(190, 724), (1, 723), (4, 934), (191, 931)],
+                    [(1325, 861), (1468, 864), (1468, 931), (1327, 933)]
+                ]
+                
+                for i, img_path in enumerate(self.image_paths):
+                    image = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+                    if image is None:
+                        continue
+
+                    # Convertir a RGB (3 canales)
+                    if len(image.shape) == 2:
+                        image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+
+                    # 1. Buscar qué coordenadas personalizadas usar (propias o heredadas)
+                    coords_assigned = None
+                    if self.custom_coords:  # Verifica que no sea None ni esté vacío
+                        if img_path in self.custom_coords and len(self.custom_coords[img_path]) > 0:
+                            # Usar la selección propia de esta imagen
+                            coords_assigned = self.custom_coords[img_path]
+                        else:
+                            # Si esta imagen no tiene, buscar la última selección hecha en cualquier otra imagen
+                            for coords in reversed(list(self.custom_coords.values())):
+                                if coords is not None and len(coords) > 0:
+                                    coords_assigned = coords
+                                    break
+                    
+                    # 2. Aplicar coords_assigned (¡OJO: aquí usamos coords_assigned, NO self.custom_coords!)
+                    if coords_assigned is not None:
+                        pts_list = []
+                        for polygon in coords_assigned:
+                            pts = np.array(polygon, np.int32)
+                            pts = pts.reshape((-1, 1, 2))
+                            pts_list.append(pts)
+                        # Pintar las áreas seleccionadas en blanco (255, 255, 255) igual que default_rects
+                        # (o cámbialo a (0, 0, 0) si prefieres negro)
+                        cv2.fillPoly(image, pts_list, (255, 255, 255))
+                    else:
+                        # Solo entra aquí si NO se hizo ninguna selección personalizada en ninguna imagen
+                        for rect_points in default_rects:
+                            image = self.draw_rectangle_from_points(image, rect_points)
+                    
+                    # Guardar la imagen procesada en la carpeta temporal
+                    filename = os.path.basename(img_path)
+                    temp_output_path = os.path.join(self.temp_dir, filename)
+                    cv2.imwrite(temp_output_path, image)
+                    
+                    # Emitir la señal con la ruta de la imagen procesada
+                    self.image_processed.emit(temp_output_path)
+                    
+                    # Actualizar el progreso
+                    progress = int(((i + 1) / total_images) * 100)
+                    self.progress_updated.emit(progress)
+                
+                # Emitir la señal con la ruta general de la carpeta temporal
+                self.path_processed.emit(self.temp_dir)
+                self.processing_finished.emit(True)
+            
+            except Exception as e:
+                self.error_occurred.emit(f"Error: {str(e)}")
 
 class Tranform_files(QThread):
     path_merged = pyqtSignal(str)

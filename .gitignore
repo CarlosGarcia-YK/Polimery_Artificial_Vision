@@ -23,4 +23,5 @@ Data/*.json
 
 *.pth
 
-~WRL1675.tmp
+~WRL1675.tmp*.ply
+*.vtp
